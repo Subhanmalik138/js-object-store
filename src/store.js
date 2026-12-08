@@ -59,22 +59,44 @@ class ObjectStore {
     await fs.promises.mkdir(this.dataDir, { recursive: true });
     await fs.promises.mkdir(this.objectsDir, { recursive: true });
     await fs.promises.mkdir(this.uploadsDir, { recursive: true });
+    this.recovery = { orphanedVersionsDropped: 0, orphanedFilesRemoved: 0, recoveredFromBackup: false };
+    const backupPath = `${this.manifestPath}.bak`;
+    let raw = null;
     try {
-      const raw = await fs.promises.readFile(this.manifestPath, 'utf8');
+      raw = await fs.promises.readFile(this.manifestPath, 'utf8');
+      JSON.parse(raw); // validate before accepting
+    } catch (err) {
+      if (err.code === 'ENOENT') {
+        raw = null; // No manifest yet — fresh store.
+      } else if (err instanceof SyntaxError) {
+        // Torn/corrupt manifest (crash mid-write is prevented by the
+        // atomic rename, but a disk fault could still do this): fall
+        // back to the previous good copy.
+        try {
+          raw = await fs.promises.readFile(backupPath, 'utf8');
+          JSON.parse(raw);
+          this.recovery.recoveredFromBackup = true;
+        } catch {
+          throw new Error('manifest.json is corrupt and no usable backup exists');
+        }
+      } else {
+        throw err;
+      }
+    }
+    if (raw !== null) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && parsed.buckets && parsed.objects) {
         this.manifest = parsed;
         if (!this.manifest.uploads) this.manifest.uploads = {};
       }
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-      // No manifest yet — fresh store.
     }
     // Recovery: drop manifest entries whose data file is gone (a crash
     // between writing the object file and the manifest leaves the reverse
     // case, which the atomic rename already prevents).
     for (const [mapKey, entry] of Object.entries(this.manifest.objects)) {
+      const before = entry.versions.length;
       entry.versions = entry.versions.filter((v) => v.deleted || this._dataFileExists(v));
+      this.recovery.orphanedVersionsDropped += before - entry.versions.length;
       if (entry.versions.length === 0) delete this.manifest.objects[mapKey];
     }
     // Recovery: drop multipart uploads whose part files are missing.
@@ -83,7 +105,52 @@ class ObjectStore {
         if (!fs.existsSync(path.join(this.dataDir, part.dataFile))) delete upload.parts[num];
       }
     }
+    // Recovery: delete data files the manifest no longer references —
+    // leftovers of a crash between writing an object file and saving
+    // the manifest that points at it.
+    this.recovery.orphanedFilesRemoved = await this._pruneOrphanedFiles();
     return this;
+  }
+
+  /** Remove unreferenced *.bin files under objects/ and uploads/. Returns the count. */
+  async _pruneOrphanedFiles() {
+    const referenced = new Set();
+    for (const entry of Object.values(this.manifest.objects)) {
+      for (const v of entry.versions) if (v.dataFile) referenced.add(path.join(this.dataDir, v.dataFile));
+    }
+    for (const upload of Object.values(this.manifest.uploads || {})) {
+      for (const part of Object.values(upload.parts || {})) {
+        referenced.add(path.join(this.dataDir, part.dataFile));
+      }
+    }
+    let removed = 0;
+    const walk = async (dir) => {
+      let entries;
+      try {
+        entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch (err) {
+        if (err.code === 'ENOENT') return;
+        throw err;
+      }
+      for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          await walk(full);
+          // Remove directories left empty by pruning.
+          try {
+            await fs.promises.rmdir(full);
+          } catch {
+            // Not empty — leave it.
+          }
+        } else if (e.name.endsWith('.bin') && !referenced.has(full)) {
+          await fs.promises.unlink(full);
+          removed++;
+        }
+      }
+    };
+    await walk(this.objectsDir);
+    await walk(this.uploadsDir);
+    return removed;
   }
 
   _dataFileExists(version) {
@@ -97,6 +164,12 @@ class ObjectStore {
   }
 
   async _save() {
+    // Keep the previous good manifest as a fallback before replacing it.
+    try {
+      await fs.promises.copyFile(this.manifestPath, `${this.manifestPath}.bak`);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err; // first save: nothing to back up
+    }
     await atomicWriteFile(this.manifestPath, JSON.stringify(this.manifest, null, 2));
   }
 
