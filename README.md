@@ -159,7 +159,7 @@ src/
   util.js       md5/ETag helpers, atomic writes, range parsing
   errors.js     S3-style errors (code + HTTP status)
   index.js      library entry point
-bin/objectstore CLI entry point
+cli/objectstore CLI entry point
 tests/          node:test suites (store, versioning, multipart, presign, cli,
                 persistence, server)
 ```
