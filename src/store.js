@@ -5,6 +5,7 @@ const path = require('node:path');
 const {
   md5Hex,
   etag,
+  multipartEtag,
   randomId,
   nowIso,
   atomicWriteFile,
@@ -17,6 +18,9 @@ const {
   bucketNotEmpty,
   invalidBucketName,
   invalidArgument,
+  noSuchUpload,
+  invalidPart,
+  entityTooSmall,
 } = require('./errors');
 
 // S3 bucket naming: 3-63 chars, lowercase, digits, dots, hyphens;
@@ -47,7 +51,7 @@ class ObjectStore {
     this.manifestPath = path.join(this.dataDir, 'manifest.json');
     this.objectsDir = path.join(this.dataDir, 'objects');
     this.uploadsDir = path.join(this.dataDir, 'uploads');
-    this.manifest = { buckets: {}, objects: {} };
+    this.manifest = { buckets: {}, objects: {}, uploads: {} };
   }
 
   /** Load the manifest from disk (or start empty) and recover state. */
@@ -60,6 +64,7 @@ class ObjectStore {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && parsed.buckets && parsed.objects) {
         this.manifest = parsed;
+        if (!this.manifest.uploads) this.manifest.uploads = {};
       }
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
@@ -75,7 +80,7 @@ class ObjectStore {
     // Recovery: drop multipart uploads whose part files are missing.
     for (const upload of Object.values(this.manifest.uploads || {})) {
       for (const [num, part] of Object.entries(upload.parts || {})) {
-        if (!fs.existsSync(part.dataFile)) delete upload.parts[num];
+        if (!fs.existsSync(path.join(this.dataDir, part.dataFile))) delete upload.parts[num];
       }
     }
     return this;
@@ -372,6 +377,147 @@ class ObjectStore {
       nextMarker: isTruncated ? contents[contents.length - 1].key : null,
     };
   }
-}
+  // ---- Multipart uploads ----------------------------------------------
+
+  /**
+   * Start a multipart upload. Returns `{ uploadId, bucket, key, initiated }`.
+   * Parts are stored under `uploads/<uploadId>/` until completed or aborted.
+   */
+  async initiateMultipart(bucket, key, { contentType, metadata } = {}) {
+    this._requireBucket(bucket);
+    if (!key) throw invalidArgument('Object key must not be empty');
+    const uploadId = randomId('up');
+    this.manifest.uploads[uploadId] = {
+      uploadId,
+      bucket,
+      key,
+      initiated: nowIso(),
+      contentType: contentType || 'application/octet-stream',
+      metadata: metadata || {},
+      parts: {},
+    };
+    await this._save();
+    return { uploadId, bucket, key, initiated: this.manifest.uploads[uploadId].initiated };
+  }
+
+  _requireUpload(bucket, key, uploadId) {
+    const upload = this.manifest.uploads[uploadId];
+    if (!upload || upload.bucket !== bucket || upload.key !== key) throw noSuchUpload(uploadId);
+    return upload;
+  }
+
+  /**
+   * Upload one part. Part numbers are 1-10000; re-uploading the same
+   * number replaces the part (S3 semantics). The 5 MiB minimum is
+   * enforced at completion time, not here, so the last part may be small.
+   */
+  async uploadPart(bucket, key, uploadId, partNumber, buffer) {
+    this._requireBucket(bucket);
+    const upload = this._requireUpload(bucket, key, uploadId);
+    if (!Number.isInteger(partNumber) || partNumber < 1 || partNumber > 10000) {
+      throw invalidArgument('partNumber must be an integer between 1 and 10000');
+    }
+    const dataFile = path.join('uploads', uploadId, `part-${partNumber}.bin`);
+    const absPath = path.join(this.dataDir, dataFile);
+    await fs.promises.mkdir(path.dirname(absPath), { recursive: true });
+    await fs.promises.writeFile(absPath, buffer);
+    const part = {
+      partNumber,
+      etag: etag(buffer),
+      size: buffer.length,
+      lastModified: nowIso(),
+      dataFile,
+    };
+    upload.parts[partNumber] = part;
+    await this._save();
+    return { partNumber, etag: part.etag, size: part.size };
+  }
+
+  listParts(bucket, key, uploadId) {
+    this._requireBucket(bucket);
+    const upload = this._requireUpload(bucket, key, uploadId);
+    const parts = Object.values(upload.parts)
+      .sort((a, b) => a.partNumber - b.partNumber)
+      .map((p) => ({ partNumber: p.partNumber, etag: p.etag, size: p.size, lastModified: p.lastModified }));
+    return { uploadId, bucket, key, parts, isTruncated: false };
+  }
+
+  /**
+   * Assemble the parts, in the order given, into the final object.
+   * Every part except the last must be at least 5 MiB (S3 rule), and each
+   * listed ETag must match the part that was actually uploaded.
+   * The resulting ETag is the S3 multipart ETag (`md5-of-md5s-N`).
+   */
+  async completeMultipart(bucket, key, uploadId, parts) {
+    this._requireBucket(bucket);
+    const upload = this._requireUpload(bucket, key, uploadId);
+    if (!Array.isArray(parts) || parts.length === 0) {
+      throw invalidArgument('complete requires a non-empty parts list');
+    }
+    const seen = new Set();
+    for (const [i, p] of parts.entries()) {
+      if (seen.has(p.partNumber)) throw invalidPart(`Duplicate part number ${p.partNumber}`);
+      seen.add(p.partNumber);
+      const stored = upload.parts[p.partNumber];
+      if (!stored) throw invalidPart(`Part ${p.partNumber} was not uploaded`);
+      if (p.etag && p.etag !== stored.etag) {
+        throw invalidPart(`ETag mismatch for part ${p.partNumber}`);
+      }
+      if (i < parts.length - 1 && stored.size < MIN_PART_SIZE) {
+        throw entityTooSmall(
+          `Part ${p.partNumber} is ${stored.size} bytes; all parts except the last must be at least ${MIN_PART_SIZE} bytes`,
+        );
+      }
+    }
+    // Assemble.
+    const buffers = [];
+    const partMd5s = [];
+    for (const p of parts) {
+      const stored = upload.parts[p.partNumber];
+      buffers.push(await fs.promises.readFile(path.join(this.dataDir, stored.dataFile)));
+      partMd5s.push(md5Hex(buffers[buffers.length - 1]));
+    }
+    const assembled = Buffer.concat(buffers);
+    const { multipartEtag } = require('./util');
+    const combinedEtag = multipartEtag(partMd5s);
+
+    // Store as a normal object version (respects the bucket's versioning),
+    // then rewrite its ETag to the multipart form.
+    const entry = await this.putObject(bucket, key, assembled, {
+      contentType: upload.contentType,
+      metadata: upload.metadata,
+    });
+    entry.etag = combinedEtag;
+    await this._save();
+
+    await this._removeUploadFiles(upload);
+    delete this.manifest.uploads[uploadId];
+    await this._save();
+    return { bucket, key, etag: combinedEtag, versionId: entry.versionId, size: assembled.length };
+  }
+
+  /** Abort an upload and delete every part file it wrote. */
+  async abortMultipart(bucket, key, uploadId) {
+    this._requireBucket(bucket);
+    const upload = this._requireUpload(bucket, key, uploadId);
+    await this._removeUploadFiles(upload);
+    delete this.manifest.uploads[uploadId];
+    await this._save();
+  }
+
+  async _removeUploadFiles(upload) {
+    for (const part of Object.values(upload.parts || {})) {
+      try {
+        await fs.promises.unlink(path.join(this.dataDir, part.dataFile));
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+      }
+    }
+    try {
+      await fs.promises.rmdir(path.join(this.dataDir, 'uploads', upload.uploadId));
+    } catch {
+      // Directory may already be gone; ignore.
+    }
+  }}
 
 module.exports = { ObjectStore, MIN_PART_SIZE };
