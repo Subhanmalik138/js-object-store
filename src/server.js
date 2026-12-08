@@ -99,10 +99,8 @@ function createServer(store, options = {}) {
       // and must not also need the bearer token.
       const isPresigned = query.has('X-Amz-Signature');
       if (!isPresigned && authenticate) authenticate(req);
-      if (isPresigned && verifyPresigned && !verifyPresigned(req, url)) {
-        const { signatureDoesNotMatch } = require('./errors');
-        throw signatureDoesNotMatch();
-      }
+      // The verifier throws AccessDenied / SignatureDoesNotMatch on failure.
+      if (isPresigned && verifyPresigned) verifyPresigned(req, url);
 
       // --- Service level -------------------------------------------------
       if (parts.length === 0) {
@@ -238,7 +236,9 @@ async function serve({ dataDir = './data', port = 9000, host = '127.0.0.1', toke
   const { createPresignVerifier } = require('./presign');
   const server = createServer(store, {
     authenticate: token ? createAuth(token) : null,
-    verifyPresigned: secret ? createPresignVerifier(secret) : null,
+    // Always installed: with no OBJECTSTORE_SECRET it falls back to the
+    // documented dev secret, so presigned URLs still work locally.
+    verifyPresigned: createPresignVerifier(secret),
   });
   await new Promise((resolve) => server.listen(port, host, resolve));
   return { server, store, port: server.address().port };
