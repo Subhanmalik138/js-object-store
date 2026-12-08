@@ -9,7 +9,7 @@ const path = require('node:path');
 const { serve } = require('../src/server');
 const { signUrl } = require('../src/presign');
 
-const BIN = path.join(__dirname, '..', 'bin', 'objectstore');
+const BIN = path.join(__dirname, '..', 'cli', 'objectstore');
 
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'objstore-'));
