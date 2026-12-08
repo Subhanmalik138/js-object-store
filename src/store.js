@@ -154,14 +154,68 @@ class ObjectStore {
     return b.versioning || 'Suspended';
   }
 
+  async setVersioning(bucket, status) {
+    const b = this._requireBucket(bucket);
+    if (status !== 'Enabled' && status !== 'Suspended') {
+      throw invalidArgument('Versioning status must be "Enabled" or "Suspended"');
+    }
+    b.versioning = status;
+    await this._save();
+    return status;
+  }
+
+  /**
+   * List every version of every object in a bucket, newest first within
+   * each key (S3 `?versions` semantics). Delete markers are included and
+   * flagged with `isDeleteMarker: true`.
+   */
+  listVersions(bucket, { prefix = '', maxKeys = 1000, keyMarker = '', versionIdMarker = '' } = {}) {
+    this._requireBucket(bucket);
+    maxKeys = Math.max(1, Math.min(1000, Number(maxKeys) || 1000));
+    const versions = [];
+    const keys = Object.keys(this.manifest.objects)
+      .filter((k) => k.startsWith(`${bucket}\n`))
+      .map((k) => k.slice(bucket.length + 1))
+      .filter((k) => k.startsWith(prefix))
+      .sort();
+    for (const key of keys) {
+      const record = this.manifest.objects[this._mapKey(bucket, key)];
+      const ordered = [...record.versions].reverse(); // newest first
+      for (const v of ordered) {
+        if (keyMarker && (key < keyMarker || (key === keyMarker && v.versionId <= versionIdMarker))) continue;
+        versions.push({
+          key,
+          versionId: v.versionId,
+          isLatest: v === record.versions[record.versions.length - 1],
+          isDeleteMarker: !!v.deleted,
+          lastModified: v.lastModified,
+          etag: v.etag,
+          size: v.size,
+          contentType: v.contentType,
+        });
+        if (versions.length >= maxKeys) break;
+      }
+      if (versions.length >= maxKeys) break;
+    }
+    const isTruncated = versions.length >= maxKeys;
+    return {
+      versions,
+      isTruncated,
+      nextKeyMarker: isTruncated ? versions[versions.length - 1].key : null,
+      nextVersionIdMarker: isTruncated ? versions[versions.length - 1].versionId : null,
+    };
+  }
+
   // ---- Objects ----------------------------------------------------------
 
   /**
    * Store an object. Returns the version entry.
-   * Versioning behaviour lives in stage 2; stage 1 keeps a single version.
+   * With versioning enabled the new version is appended and old versions
+   * are kept; with versioning suspended the object is replaced by a
+   * single fresh version.
    */
   async putObject(bucket, key, buffer, { contentType, metadata } = {}) {
-    this._requireBucket(bucket);
+    const bucketRecord = this._requireBucket(bucket);
     if (!key) throw invalidArgument('Object key must not be empty');
     const versionId = randomId('v');
     const dataFile = this._relativeDataPath(bucket, key, versionId);
@@ -178,7 +232,16 @@ class ObjectStore {
       deleted: false,
       dataFile,
     };
-    this.manifest.objects[this._mapKey(bucket, key)] = { versions: [entry] };
+    const mapKey = this._mapKey(bucket, key);
+    const versioningEnabled = bucketRecord.versioning === 'Enabled';
+    if (versioningEnabled && this.manifest.objects[mapKey]) {
+      this.manifest.objects[mapKey].versions.push(entry);
+    } else {
+      // Replacing: remove the previous version's data file(s) first.
+      const old = this.manifest.objects[mapKey];
+      if (old) for (const v of old.versions) await this._removeDataFile(v);
+      this.manifest.objects[mapKey] = { versions: [entry] };
+    }
     await this._save();
     return entry;
   }
@@ -212,11 +275,15 @@ class ObjectStore {
   }
 
   /**
-   * Delete an object. Stage 1: removes the object and its data files.
-   * Returns `{ versionId }` of the version that was removed (or null).
+   * Delete an object.
+   * - With a versionId: permanently removes that one version.
+   * - Without one, versioning enabled: appends a delete marker — the
+   *   object reads as deleted, but earlier versions stay retrievable.
+   * - Without one, versioning suspended: removes the object entirely.
+   * Returns `{ versionId, deleteMarker }`.
    */
   async deleteObject(bucket, key, { versionId } = {}) {
-    this._requireBucket(bucket);
+    const bucketRecord = this._requireBucket(bucket);
     const mapKey = this._mapKey(bucket, key);
     const record = this.manifest.objects[mapKey];
     if (!record || record.versions.length === 0) throw noSuchKey(key);
@@ -227,12 +294,28 @@ class ObjectStore {
       await this._removeDataFile(removed);
       if (record.versions.length === 0) delete this.manifest.objects[mapKey];
       await this._save();
-      return { versionId };
+      return { versionId, deleteMarker: false };
     }
+    if (bucketRecord.versioning === 'Enabled') {
+      const marker = {
+        versionId: randomId('v'),
+        size: 0,
+        etag: null,
+        contentType: null,
+        metadata: {},
+        lastModified: nowIso(),
+        deleted: true,
+        dataFile: null,
+      };
+      record.versions.push(marker);
+      await this._save();
+      return { versionId: marker.versionId, deleteMarker: true };
+    }
+    const lastVersionId = record.versions[record.versions.length - 1].versionId;
     for (const v of record.versions) await this._removeDataFile(v);
     delete this.manifest.objects[mapKey];
     await this._save();
-    return { versionId: record.versions[record.versions.length - 1].versionId };
+    return { versionId: lastVersionId, deleteMarker: false };
   }
 
   async _removeDataFile(version) {
